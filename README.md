@@ -588,6 +588,168 @@ For teams that want more control, [Atlantis](https://www.runatlantis.io/) is wor
 
 ---
 
+## Terragrunt: Terraform at Scale
+
+Terraform is powerful, but as your infrastructure grows across multiple environments and AWS accounts, you start hitting repetition problems. Every environment (dev, staging, prod) needs the same backend config, the same provider block, the same module calls — just with different variable values. That's where Terragrunt comes in.
+
+Terragrunt is a thin wrapper around Terraform that adds DRY (Don't Repeat Yourself) patterns, making it practical to manage large multi-environment, multi-account infrastructure.
+
+### The Problem Terragrunt Solves
+
+Without Terragrunt, a typical multi-environment setup looks like this:
+
+```
+environments/
+├── dev/
+│   ├── main.tf        # Duplicate
+│   ├── backend.tf     # Duplicate (different bucket key)
+│   ├── variables.tf   # Duplicate
+│   └── terraform.tfvars
+├── staging/
+│   ├── main.tf        # Duplicate
+│   ├── backend.tf     # Duplicate
+│   ├── variables.tf   # Duplicate
+│   └── terraform.tfvars
+└── prod/
+    ├── main.tf        # Duplicate
+    ├── backend.tf     # Duplicate
+    ├── variables.tf   # Duplicate
+    └── terraform.tfvars
+```
+
+You're copying the same files everywhere and manually keeping them in sync. One missed update and dev drifts from prod.
+
+### Terragrunt Project Structure
+
+With Terragrunt, you define your module once and configure each environment separately:
+
+```
+infrastructure/
+├── terragrunt.hcl          # Root config — shared backend, provider settings
+├── modules/
+│   └── vpc/                # Reusable Terraform module
+│       ├── main.tf
+│       ├── variables.tf
+│       └── outputs.tf
+└── environments/
+    ├── dev/
+    │   └── vpc/
+    │       └── terragrunt.hcl   # Just the env-specific values
+    ├── staging/
+    │   └── vpc/
+    │       └── terragrunt.hcl
+    └── prod/
+        └── vpc/
+            └── terragrunt.hcl
+```
+
+### Root terragrunt.hcl
+
+The root config defines the remote state backend once — all environments inherit it:
+
+```hcl
+# infrastructure/terragrunt.hcl
+
+remote_state {
+  backend = "s3"
+  generate = {
+    path      = "backend.tf"
+    if_exists = "overwrite_terragrunt"
+  }
+  config = {
+    bucket         = "my-terraform-state"
+    key            = "${path_relative_to_include()}/terraform.tfstate"
+    region         = "us-east-1"
+    encrypt        = true
+    dynamodb_table = "terraform-state-lock"
+  }
+}
+
+# Generate provider config for every environment automatically
+generate "provider" {
+  path      = "provider.tf"
+  if_exists = "overwrite_terragrunt"
+  contents  = <<EOF
+provider "aws" {
+  region = var.aws_region
+}
+EOF
+}
+```
+
+`path_relative_to_include()` is the key — it automatically sets the S3 key to the environment path, so dev state goes to `environments/dev/vpc/terraform.tfstate` and prod goes to `environments/prod/vpc/terraform.tfstate`. No manual configuration per environment.
+
+### Environment terragrunt.hcl
+
+Each environment just points to the module and sets its own values:
+
+```hcl
+# environments/prod/vpc/terragrunt.hcl
+
+include "root" {
+  path = find_in_parent_folders()  # Picks up the root terragrunt.hcl
+}
+
+terraform {
+  source = "../../../modules/vpc"
+}
+
+inputs = {
+  aws_region       = "us-east-1"
+  vpc_cidr         = "10.0.0.0/16"
+  environment      = "prod"
+  cluster_name     = "prod-eks"
+}
+```
+
+That's it. No backend config, no provider block — all inherited from the root. The module code is defined once and reused across every environment.
+
+### Running Terragrunt
+
+The commands mirror Terraform exactly:
+
+```bash
+# Plan a single environment
+terragrunt plan
+
+# Apply a single environment
+terragrunt apply
+
+# Run across ALL environments at once (from the root)
+terragrunt run-all plan
+terragrunt run-all apply
+
+# Destroy all environments (use with extreme care)
+terragrunt run-all destroy
+```
+
+`run-all` is what makes Terragrunt genuinely powerful for large setups — it detects dependencies between modules and applies them in the correct order automatically.
+
+### Terragrunt vs Terraform Workspaces
+
+Terraform has a built-in feature called workspaces for managing multiple environments. Here's why most teams prefer Terragrunt instead:
+
+| Feature | Terraform Workspaces | Terragrunt |
+|---|---|---|
+| State isolation | Shared backend, different keys | Fully separate backends |
+| Code reuse | Same code, different vars | Modules + DRY config |
+| Multi-account | Awkward | First-class support |
+| Dependency management | Manual | Automatic with `run-all` |
+| Blast radius | High (one mistake affects all) | Low (isolated per env) |
+
+Workspaces work fine for simple projects. Once you're managing multiple AWS accounts or more than two environments, Terragrunt is the better choice.
+
+### When to Reach for Terragrunt
+
+You probably don't need Terragrunt if you have one environment and one AWS account. Reach for it when:
+
+- You're managing dev, staging, and prod with the same infrastructure code
+- You're working across multiple AWS accounts (common in enterprise setups)
+- You find yourself copying and pasting backend configs between directories
+- You want `run-all` to deploy your entire infrastructure stack in one command
+
+---
+
 ## Conclusion
 
 Infrastructure as Code is not just a DevOps trend — it's the baseline expectation for any team running cloud infrastructure at scale. The ability to version, review, test, and reproduce your infrastructure is what separates reliable systems from fragile ones.
@@ -601,6 +763,7 @@ The best way to get comfortable with Terraform is to use it on something real. T
 ## Resources
 
 - [Terraform Documentation](https://developer.hashicorp.com/terraform/docs)
+- [Terragrunt Documentation](https://terragrunt.gruntwork.io/docs/)
 - [AWS Provider Registry](https://registry.terraform.io/providers/hashicorp/aws/latest/docs)
 - [tfsec — Terraform Security Scanner](https://github.com/aquasecurity/tfsec)
 - [checkov — Policy-as-Code](https://www.checkov.io/)
